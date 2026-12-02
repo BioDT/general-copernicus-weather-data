@@ -105,7 +105,12 @@ def get_weather_data(
         coordinates_list (list of dict): List of dictionaries with 'lat' and 'lon' keys
             ({'lat': float, 'lon': float}).
         months (list of int): Months list (1-12, default is [1, 2, ... 12]).
-        data_format (str): Data format ('grib' or 'netcdf', default is 'grib').
+        data_format (str): Data format ('grib' or 'netcdf', default is 'grib'), or 'timeseries' to use the
+            ERA5-Land hourly time-series dataset ("reanalysis-era5-land-timeseries"). The time-series option
+            requests the grid cell around each location for the whole time range at once (usually within a
+            minute instead of queued gridded requests per four months) and interpolates bilinearly from its
+            0.1° corner grid points like the gridded data. It requires agreement to the Terms of Use of the
+            time-series dataset; 'download_area', 'check_larger_areas', and 'grid_resolution' do not apply.
         download_area (bool): Download raw weather data for whole area covering all locations from the coordinates
             list at grid resolution (default is True).
             If False, data will be downloaded for each location separately (only available for 'netcdf' format).
@@ -119,8 +124,42 @@ def get_weather_data(
     Returns:
         None
     """
+    if target_folder is None:
+        target_folder = "weatherDataPrepared"
+
     # Prepare requests
     months_list = rwd.construct_months_list(years, months)
+
+    if data_format == "timeseries":
+        # One time-series request per location, for its surrounding grid cell and the whole time range
+        client = rwd.cdsapi.Client()
+
+        for coordinates in coordinates_list:
+            area_coordinates = ut.get_area_coordinates(
+                [coordinates], resolution=rwd.TIMESERIES_GRID_RESOLUTION
+            )
+            logger.info(
+                f"Requesting weather time series for grid cell around latitude: {coordinates['lat']}, "
+                f"longitude: {coordinates['lon']} ..."
+            )
+            request, file_name = rwd.configure_timeseries_request(
+                DATA_VAR_SPECS, area_coordinates, months_list
+            )
+            cds_api_url = rwd.download_timeseries_data(
+                request, file_name, client=client
+            )
+            rwd.weather_timeseries_to_txt_file(
+                DATA_VAR_SPECS,
+                coordinates,
+                months_list,
+                file_name,
+                area_coordinates,
+                final_time_resolution=final_time_resolution,
+                target_folder=target_folder,
+                data_source=cds_api_url,
+            )
+
+        return
 
     if data_format == "grib" and not download_area:
         logger.warning(
