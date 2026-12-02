@@ -216,14 +216,14 @@ def get_file_suffix(data_format):
     Determine data file ending based on data format.
 
     Parameters:
-        data_format (str): Data format ('netcdf' or 'grib' or 'txt').
+        data_format (str): Data format ('netcdf', 'grib', 'txt', or 'zip').
 
     Returns:
         str: Data file suffix.
     """
     if data_format == "netcdf":
         return ".nc"
-    elif data_format in ["grib", "txt"]:
+    elif data_format in ["grib", "txt", "zip"]:
         return f".{data_format}"
     else:
         try:

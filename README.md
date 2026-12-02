@@ -40,12 +40,28 @@ Parameters:
 - coordinates_list (list of dict): List of dictionaries with 'lat' and 'lon' keys ({'lat': float, 'lon': float}).
 
 - months (list of int): Months list (1-12, default is [1, 2, ... 12]).
-- data_format (str): Data format ('grib' or 'netcdf', default is 'grib').
+- data_format (str): Data format ('grib' or 'netcdf', default is 'grib'), or 'timeseries' to use the ERA5-Land hourly time-series dataset (see below). 'download_area', 'check_larger_areas', and 'grid_resolution' do not apply to 'timeseries'.
 - download_area (bool): Download raw weather data for whole area covering all locations from the coordinates list at grid resolution (default is True). If False, data will be downloaded for each location separately (only available for 'netcdf' format).
 - check_larger_areas (bool): If existing weather data for the area from previous downloads is not available on the OPeNDAP server, look for larger available areas containing the area (up to the search limit) for which (some) weather data is already available and use this area (default is True).
 - grid_resolution (float): Grid resolution (0.1 or 0.25, default is 0.1).
 - final_time_resolution (str): Resolution for final text file ('hourly' or 'daily', default is 'daily').
 - target_folder (str or Path): Target folder for .txt files (default is 'weatherDataPrepared').
+
+### Fast requests from the ERA5-Land time-series dataset
+
+`data_format="timeseries"` requests the hourly series of the 0.1° grid cell around each location from the
+["ERA5-Land hourly time-series data from 1950 to present"](https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-timeseries)
+dataset in one request per location, for the whole time range. This usually completes within a minute,
+whereas the gridded requests are queued separately for each four-month period (3N + 2 requests for N years).
+The values at the corner grid points are interpolated bilinearly and processed exactly like the gridded data,
+so the prepared hourly and daily files have the same format and values (up to float rounding):
+
+```python
+get_weather_data(years, coordinates, data_format="timeseries", target_folder="weatherDataPrepared")
+```
+
+This requires agreement to the Terms of Use of the time-series dataset in the CDS. Raw archives are stored in
+`weatherDataRaw` (`..._hourly__timeseries.zip`); they are not mirrored on the OPeNDAP server.
 
 ## Developers
 Developed in the BioDT project (until 2025-05) by Thomas Banitz (UFZ) with contributions by Franziska Taubert (UFZ) 
@@ -78,6 +94,7 @@ ERA5-Land hourly data from 1950 to present:
 ERA5-Land hourly data from 1950 to present. 
 Copernicus Climate Change Service (C3S) Climate Data Store (CDS). https://doi.org/10.24381/cds.e2161bac
 - Website: https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land
+- Time-series dataset (option `data_format="timeseries"`): https://cds.climate.copernicus.eu/datasets/reanalysis-era5-land-timeseries
 - Online documentation: https://confluence.ecmwf.int/display/CKB/ERA5-Land%3A+data+documentation
 - Full licence to use Copernicus products: https://apps.ecmwf.int/datasets/licences/copernicus/
 - Access via Climate Data Store (CDS) Application Program Interface (API):

@@ -44,6 +44,7 @@ Data source:
 """
 
 import os
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -566,6 +567,48 @@ def weather_data_to_txt_file(
             else:
                 data_hourly = data_temp
 
+    write_prepared_weather_data(
+        data_hourly,
+        data_var_specs,
+        coordinates,
+        months_list,
+        tz_offset,
+        data_query_protocol=data_query_protocol,
+        final_time_resolution=final_time_resolution,
+        target_folder=target_folder,
+        data_specifier="hourly__" + data_format,
+    )
+
+
+def write_prepared_weather_data(
+    data_hourly,
+    data_var_specs,
+    coordinates,
+    months_list,
+    tz_offset,
+    *,
+    data_query_protocol=None,
+    final_time_resolution="daily",
+    target_folder="weatherDataPrepared",
+    data_specifier="hourly__grib",
+):
+    """
+    Trim hourly data to complete local days, write hourly .txt file (and data query protocol),
+    and convert to daily data if needed.
+
+    Parameters:
+        data_hourly (dataframe): Hourly data from 00:00 UTC of the first day of the first entry of
+            'months_list' to 23:00 UTC of the last day of the last entry, with accumulated variables
+            as accumulated since the previous 00:00 UTC (value at 00:00 UTC = total of the previous day).
+        data_var_specs (dict): Dictionary of variable specifications.
+        coordinates (dict): Location as dictionary with 'lat' and 'lon' keys ({'lat': float, 'lon': float}).
+        months_list (list): List of (year, month_str) pairs used for the data.
+        tz_offset (timedelta): Offset of local time zone to UTC (full hours only).
+        data_query_protocol (list): Rows for the data query protocol file (default is None).
+        final_time_resolution (str): Temporal resolution for final .txt file ('hourly' or 'daily', default is 'daily').
+        target_folder (str or Path): Target folder for .txt files (default is 'weatherDataPrepared').
+        data_specifier (str): Data specifier for the hourly file name (default is 'hourly__grib').
+    """
     # Remove all data before 00:00 local time at first day (no time gaps in data was checked in construct_months_list)
     tz_offset_hours = int(tz_offset.total_seconds() / 3600)
     len_month_start = ut.get_days_in_month(months_list[0][0], int(months_list[0][1]))
@@ -585,7 +628,7 @@ def weather_data_to_txt_file(
         folder=target_folder,
         data_format="txt",
         time_specifier=time_range,
-        data_specifier="hourly__" + data_format,
+        data_specifier=data_specifier,
     )
     data_hourly.to_csv(
         file_name, sep="\t", index=False, float_format="%.6f", na_rep="nan"
@@ -612,3 +655,386 @@ def weather_data_to_txt_file(
             tz_offset_hours=tz_offset_hours,
             target_folder=target_folder,
         )
+
+
+# ---------------------------------------------------------------------------------------------
+# ERA5-Land hourly time-series (dataset "reanalysis-era5-land-timeseries")
+#
+# The time-series dataset serves complete hourly series for single grid points from an
+# optimised store, typically within a minute for several years, instead of the queued
+# gridded requests above (3N + 2 requests for N years). Requesting the grid cell around a
+# location returns its corner grid points, which are interpolated exactly as the gridded data
+# (bilinear, xarray .interp). Differences to the gridded data:
+# - accumulated variables come as hourly amounts for the hour ending at 'valid_time'; they are
+#   re-accumulated since the previous 00:00 UTC to match the gridded data layout;
+# - one request covers the full time range, data come as CSV inside a ZIP archive.
+# ---------------------------------------------------------------------------------------------
+
+TIMESERIES_DATASET = "reanalysis-era5-land-timeseries"
+TIMESERIES_GRID_RESOLUTION = 0.1
+
+
+def get_timeseries_date_range(months_list):
+    """
+    Get the date range to request from the time-series dataset for a months list.
+
+    Parameters:
+        months_list (list): List of (year, month_str) pairs, 'month_str' can be one (e.g. '03')
+            or a range of months (e.g. '01-04').
+
+    Returns:
+        tuple: (start_date, end_date) as 'YYYY-MM-DD' strings. The start date is the day before the
+            first month, so that the accumulated values at 00:00 UTC of the first day can be formed.
+    """
+    first_year, first_month_str = months_list[0]
+    last_year, last_month_str = months_list[-1]
+    first_month = int(first_month_str.split("-")[0])
+    last_month = int(last_month_str.split("-")[-1])
+    start_date = pd.Timestamp(year=first_year, month=first_month, day=1) - pd.Timedelta(
+        days=1
+    )
+    end_date = pd.Timestamp(
+        year=last_year,
+        month=last_month,
+        day=ut.get_days_in_month(last_year, last_month),
+    )
+
+    return start_date.strftime("%Y-%m-%d"), end_date.strftime("%Y-%m-%d")
+
+
+def construct_timeseries_request(area_coordinates, start_date, end_date, variables):
+    """
+    Construct a request for the ERA5-Land time-series dataset.
+
+    Parameters:
+        area_coordinates (dict): Grid cell with 'lat_start', 'lat_end', 'lon_start', and 'lon_end' keys
+            (grid point coordinates, e.g. from utils.get_area_coordinates with map_to_grid=True).
+        start_date (str): First date ('YYYY-MM-DD').
+        end_date (str): Last date ('YYYY-MM-DD').
+        variables (list): List of variables to request.
+
+    Returns:
+        dict: Dictionary representing the data request parameters.
+    """
+    # The area is extended by half a grid step in each direction, so that the requested box
+    # contains the corner grid points regardless of how the service treats its boundaries.
+    margin = TIMESERIES_GRID_RESOLUTION / 2
+    lat_values = [area_coordinates["lat_start"], area_coordinates["lat_end"]]
+    lon_values = [area_coordinates["lon_start"], area_coordinates["lon_end"]]
+    request = {
+        "variable": variables,
+        "area": [  # north, west, south, east
+            round(max(lat_values) + margin, 2),
+            round(min(lon_values) - margin, 2),
+            round(min(lat_values) - margin, 2),
+            round(max(lon_values) + margin, 2),
+        ],
+        "date": [f"{start_date}/{end_date}"],
+        "data_format": "csv",
+    }
+
+    return request
+
+
+def configure_timeseries_request(data_var_specs, area_coordinates, months_list):
+    """
+    Configure the time-series request and the raw data file name for a grid cell and months list.
+
+    Parameters:
+        data_var_specs (dict): Dictionary of variable specifications.
+        area_coordinates (dict): Grid cell with 'lat_start', 'lat_end', 'lon_start', and 'lon_end' keys.
+        months_list (list): List of (year, month_str) pairs.
+
+    Returns:
+        tuple: (request dictionary, file name of the raw ZIP archive).
+    """
+    start_date, end_date = get_timeseries_date_range(months_list)
+    long_names = [entries["long_name"] for entries in data_var_specs.values()]
+    request = construct_timeseries_request(
+        area_coordinates, start_date, end_date, long_names
+    )
+    file_name = ut.construct_weather_data_file_name(
+        area_coordinates,
+        folder="weatherDataRaw",
+        data_format="zip",
+        time_specifier=f"{start_date}_{end_date}",
+        data_specifier="hourly__timeseries",
+        precision=1,
+    )
+
+    return request, file_name
+
+
+def download_timeseries_data(request, file_name, *, client=None):
+    """
+    Download data from the ERA5-Land time-series dataset via CDS API.
+
+    Parameters:
+        request (dict): Request from construct_timeseries_request.
+        file_name (str or Path): Target ZIP file.
+        client (cdsapi.Client): Client to use (default is None, i.e. a new client).
+
+    Returns:
+        str: URL of CDS API client.
+    """
+    Path(file_name).parent.mkdir(parents=True, exist_ok=True)
+
+    if client is None:
+        client = cdsapi.Client()
+
+    client.retrieve(TIMESERIES_DATASET, request, file_name)
+
+    return client.url
+
+
+def read_timeseries_archive(file_name, short_names):
+    """
+    Read hourly grid point series for the given variables from a time-series ZIP archive.
+
+    Parameters:
+        file_name (str or Path): ZIP archive returned by the time-series dataset.
+        short_names (list): Short variable names (CSV column names, e.g. 'tp', 't2m', 'ssrd').
+
+    Returns:
+        dict: For each short name a dataframe with 'valid_time' (UTC), 'latitude', 'longitude',
+            and 'value' columns.
+    """
+    series = {}
+
+    with zipfile.ZipFile(file_name) as archive:
+        for member in archive.namelist():
+            if not member.endswith(".csv"):
+                continue
+
+            with archive.open(member) as csv_file:
+                data = pd.read_csv(csv_file)
+
+            for short_name in short_names:
+                if short_name in data.columns:
+                    series[short_name] = pd.DataFrame(
+                        {
+                            "valid_time": pd.to_datetime(data["valid_time"]),
+                            "latitude": data["latitude"].round(4),
+                            "longitude": data["longitude"].round(4),
+                            "value": data[short_name].astype(float),
+                        }
+                    )
+
+    missing = [name for name in short_names if name not in series]
+
+    if missing:
+        try:
+            raise ValueError(
+                f"Time-series archive '{file_name}' does not contain variable(s): {', '.join(missing)}."
+            )
+        except ValueError as e:
+            logger.error(e)
+            raise
+
+    return series
+
+
+def accumulate_since_utc_day_start(values, valid_times):
+    """
+    Re-accumulate hourly amounts as in the gridded ERA5-Land data: accumulated since the previous
+    00:00 UTC, so that the value at 00:00 UTC is the total of the previous day.
+
+    Parameters:
+        values (numpy.ndarray): Hourly amounts, each for the hour ending at the corresponding valid time.
+        valid_times (pandas.DatetimeIndex or array-like): Valid times (UTC), consecutive hours.
+
+    Returns:
+        numpy.ndarray: Accumulated values.
+    """
+    valid_times = pd.DatetimeIndex(valid_times)
+    # Each hour ending at valid time t belongs to the accumulation period of the UTC day of t - 1 h.
+    accumulation_day = (valid_times - pd.Timedelta(hours=1)).normalize()
+
+    return (
+        pd.Series(np.asarray(values, dtype=float))
+        .groupby(np.asarray(accumulation_day))
+        .cumsum()
+        .to_numpy()
+    )
+
+
+def timeseries_to_hourly(
+    series,
+    data_var_specs,
+    coordinates,
+    area_coordinates,
+    months_list,
+    tz_offset,
+):
+    """
+    Build hourly data at a location from grid point time series, in the same layout as obtained
+    from the gridded data (bilinear interpolation, accumulated variables since 00:00 UTC).
+
+    Parameters:
+        series (dict): Output of read_timeseries_archive.
+        data_var_specs (dict): Dictionary of variable specifications.
+        coordinates (dict): Location as dictionary with 'lat' and 'lon' keys.
+        area_coordinates (dict): Grid cell with 'lat_start', 'lat_end', 'lon_start', and 'lon_end' keys.
+        months_list (list): List of (year, month_str) pairs.
+        tz_offset (timedelta): Offset of local time zone to UTC (full hours only).
+
+    Returns:
+        dataframe: Hourly data from 00:00 UTC of the first day of the first entry of 'months_list'
+            to 23:00 UTC of the last day of the last entry.
+    """
+    start_date, end_date = get_timeseries_date_range(months_list)
+    first_time = pd.Timestamp(start_date) + pd.Timedelta(days=1)
+    last_time = pd.Timestamp(end_date) + pd.Timedelta(hours=23)
+    expected_times = pd.date_range(first_time, last_time, freq="h")
+    tz_label = ut.format_offset(tz_offset, add_utc=False)
+    expected_lats = sorted(
+        {round(area_coordinates[k], 4) for k in ("lat_start", "lat_end")}
+    )
+    expected_lons = sorted(
+        {round(area_coordinates[k], 4) for k in ("lon_start", "lon_end")}
+    )
+
+    data_hourly = pd.DataFrame(
+        {
+            "Valid time": [
+                t.isoformat(timespec="minutes") + "+00:00" for t in expected_times
+            ],  # CDS times are UTC
+            "Local time": [
+                (t + tz_offset).isoformat(timespec="minutes") + tz_label
+                for t in expected_times  # local time, but w/o daylight saving time
+            ],
+        }
+    )
+
+    for var_name, specs in data_var_specs.items():
+        data = series[specs["short_name"]]
+        data = data[
+            data["latitude"].isin(expected_lats) & data["longitude"].isin(expected_lons)
+        ]
+        grid = (
+            data.set_index(["valid_time", "latitude", "longitude"])["value"]
+            .sort_index()
+            .to_xarray()
+        )
+        found_lats = sorted(grid["latitude"].values.round(4).tolist())
+        found_lons = sorted(grid["longitude"].values.round(4).tolist())
+
+        if found_lats != expected_lats or found_lons != expected_lons:
+            try:
+                raise ValueError(
+                    f"Time-series data for '{var_name}' do not contain the grid points around the location "
+                    f"(expected latitudes {expected_lats} and longitudes {expected_lons}, "
+                    f"found {found_lats} and {found_lons})."
+                )
+            except ValueError as e:
+                logger.error(e)
+                raise
+
+        if "(acc.)" in specs["col_name_hourly"]:
+            # Hourly amounts -> accumulated since previous 00:00 UTC, separately for each grid point
+            grid = xr.apply_ufunc(
+                accumulate_since_utc_day_start,
+                grid,
+                grid["valid_time"],
+                input_core_dims=[["valid_time"], ["valid_time"]],
+                output_core_dims=[["valid_time"]],
+                vectorize=True,
+            ).transpose("valid_time", "latitude", "longitude")
+
+        grid = grid.sel(valid_time=slice(first_time, last_time))
+
+        if grid.sizes["valid_time"] != len(expected_times):
+            try:
+                raise ValueError(
+                    f"Time-series data for '{var_name}' are incomplete ({grid.sizes['valid_time']} of "
+                    f"{len(expected_times)} hours from {first_time} to {last_time})."
+                )
+            except ValueError as e:
+                logger.error(e)
+                raise
+
+        # Same interpolation as for gridded data (default linear, i.e. bilinear in latitude and longitude)
+        data_values = grid.interp(
+            latitude=coordinates["lat"], longitude=coordinates["lon"]
+        ).values.flatten()
+        nan_count = int(np.isnan(data_values).sum())
+
+        if nan_count:
+            logger.warning(
+                f"Interpolated time-series values for '{var_name}' contain NaNs ({nan_count} time points)."
+            )
+
+        data_hourly[specs["col_name_hourly"]] = cwd.convert_units(
+            data_values, specs["unit_conversion"]
+        )
+
+    return data_hourly
+
+
+def weather_timeseries_to_txt_file(
+    data_var_specs,
+    coordinates,
+    months_list,
+    raw_file_name,
+    area_coordinates,
+    *,
+    final_time_resolution="daily",
+    target_folder="weatherDataPrepared",
+    data_source="https://cds.climate.copernicus.eu/api",
+):
+    """
+    Process ERA5-Land time-series data for a location and write the same .txt files as for gridded data.
+
+    Parameters:
+        data_var_specs (dict): Dictionary of variable specifications.
+        coordinates (dict): Location as dictionary with 'lat' and 'lon' keys ({'lat': float, 'lon': float}).
+        months_list (list): List of (year, month_str) pairs.
+        raw_file_name (str or Path): ZIP archive downloaded from the time-series dataset.
+        area_coordinates (dict): Grid cell with 'lat_start', 'lat_end', 'lon_start', and 'lon_end' keys.
+        final_time_resolution (str): Temporal resolution for final .txt file ('hourly' or 'daily', default is 'daily').
+        target_folder (str or Path): Target folder for .txt files (default is 'weatherDataPrepared').
+        data_source (str): URL used in data requests (default is 'https://cds.climate.copernicus.eu/api').
+    """
+    years_to_check = np.unique([item[0] for item in months_list])
+    tz_offset = ut.get_time_zone(
+        coordinates, return_as_offset=True, years=years_to_check
+    )
+    short_names = [entries["short_name"] for entries in data_var_specs.values()]
+    series = read_timeseries_archive(raw_file_name, short_names)
+    data_hourly = timeseries_to_hourly(
+        series,
+        data_var_specs,
+        coordinates,
+        area_coordinates,
+        months_list,
+        tz_offset,
+    )
+
+    # Get file creation time (or modification time if creation time is not available)
+    time_stamp = (
+        datetime.fromtimestamp(os.path.getctime(raw_file_name))
+        .astimezone(timezone.utc)  # convert to UTC
+        .isoformat(timespec="seconds")
+    )
+    start_date, end_date = get_timeseries_date_range(months_list)
+    extra_info = (
+        f"{TIMESERIES_DATASET} {start_date}/{end_date}, grid points "
+        f"lat {area_coordinates['lat_start']}-{area_coordinates['lat_end']}, "
+        f"lon {area_coordinates['lon_start']}-{area_coordinates['lon_end']}, bilinear interpolation"
+    )
+    data_query_protocol = [
+        [year, month_str, data_source, time_stamp, extra_info]
+        for year, month_str in months_list
+    ]
+
+    write_prepared_weather_data(
+        data_hourly,
+        data_var_specs,
+        coordinates,
+        months_list,
+        tz_offset,
+        data_query_protocol=data_query_protocol,
+        final_time_resolution=final_time_resolution,
+        target_folder=target_folder,
+        data_specifier="hourly__timeseries",
+    )
